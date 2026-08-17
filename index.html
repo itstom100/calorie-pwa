@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
 <title>Log Book — Calorie Tracker</title>
 <link rel="manifest" href="/manifest.json" />
 <meta name="theme-color" content="#111110" />
@@ -10,13 +10,23 @@
 <meta name="apple-mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
 <style>
-  * { box-sizing: border-box; }
+  * { box-sizing: border-box; touch-action: manipulation; }
+  html, body {
+    overscroll-behavior: none;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+  input, textarea {
+    -webkit-user-select: text;
+    user-select: text;
+  }
   body {
     margin: 0;
     background: #111110;
     color: #ede9df;
     font-family: 'Courier New', ui-monospace, monospace;
     -webkit-font-smoothing: antialiased;
+    overscroll-behavior-y: none;
   }
   #app { max-width: 480px; margin: 0 auto; padding: 20px 16px 48px; min-height: 100vh; }
   input, button { font-family: inherit; }
@@ -117,16 +127,18 @@ async function estimateFromText(description) {
     method: 'POST', headers: {'Content-Type':'application/json'},
     body: JSON.stringify({ type:'text', description })
   });
-  if (!res.ok) throw new Error('estimate failed');
-  return res.json();
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail || data.error || 'estimate failed');
+  return data;
 }
 async function estimateFromImage(base64, mediaType) {
   const res = await fetch('/api/estimate', {
     method: 'POST', headers: {'Content-Type':'application/json'},
     body: JSON.stringify({ type:'image', imageBase64: base64, mediaType })
   });
-  if (!res.ok) throw new Error('estimate failed');
-  return res.json();
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail || data.error || 'estimate failed');
+  return data;
 }
 
 function addEntry(item) {
@@ -176,7 +188,7 @@ async function handleLogText() {
     });
     state.input='';
   } catch(e) {
-    state.error="Couldn't estimate that — try manual entry or a photo.";
+    state.error = String(e.message || e).slice(0,160) || "Couldn't estimate that — try manual entry.";
   }
   state.busy=false; render();
 }
@@ -204,7 +216,7 @@ async function handlePhoto(file) {
       fat: Math.round(Number(parsed.fat)||0),
     });
   } catch(e) {
-    state.error="Couldn't read that photo — try again or enter manually.";
+    state.error = String(e.message || e).slice(0,160) || "Couldn't read that photo — try again.";
   }
   state.busy=false; render();
 }
