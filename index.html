@@ -1,0 +1,439 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+<title>Log Book — Calorie Tracker</title>
+<link rel="manifest" href="/manifest.json" />
+<meta name="theme-color" content="#111110" />
+<link rel="apple-touch-icon" href="/icons/icon-192.png" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: #111110;
+    color: #ede9df;
+    font-family: 'Courier New', ui-monospace, monospace;
+    -webkit-font-smoothing: antialiased;
+  }
+  #app { max-width: 480px; margin: 0 auto; padding: 20px 16px 48px; min-height: 100vh; }
+  input, button { font-family: inherit; }
+  input[type="text"], input[type="number"] {
+    background: #1c1c1a; border: 1px solid #34342f; color: #ede9df;
+    padding: 10px 12px; font-size: 13px; width: 100%;
+  }
+  button { cursor: pointer; }
+  .row { display: flex; gap: 8px; }
+  .muted { color: #8a877d; }
+  .accent { color: #3ecf8e; }
+  .card { background: #1c1c1a; border: 1px solid #34342f; padding: 16px; }
+  .hairline { border-bottom: 1px solid #34342f; }
+  .btn-primary {
+    background: #3ecf8e; border: none; color: #0d1a14; font-weight: bold;
+    padding: 0 16px; font-size: 13px;
+  }
+  .btn-ghost {
+    background: none; border: 1px solid #34342f; color: #ede9df; padding: 4px 10px;
+  }
+  .icon-btn {
+    background: #1c1c1a; border: 1px solid #34342f; color: #ede9df;
+    width: 42px; display: flex; align-items: center; justify-content: center; font-size: 16px;
+  }
+  .chip {
+    background: #1c1c1a; border: 1px solid #34342f; color: #ede9df;
+    padding: 6px 10px; font-size: 11px; white-space: nowrap; flex-shrink: 0;
+  }
+  .chip:active { background: #262622; }
+  #toast {
+    position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%);
+    background: #c05a55; color: #fff; padding: 8px 16px; font-size: 12px;
+    display: none; max-width: 90%; text-align: center;
+  }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<div id="toast"></div>
+<input type="file" id="cameraInput" accept="image/*" capture="environment" style="display:none" />
+<input type="file" id="uploadInput" accept="image/*" style="display:none" />
+
+<script>
+const bg='#111110', card='#1c1c1a', line='#34342f', text='#ede9df', sub='#8a877d', accent='#3ecf8e', bad='#c05a55';
+
+const todayStr = (d = new Date()) => {
+  const off = d.getTimezoneOffset();
+  const local = new Date(d.getTime() - off*60000);
+  return local.toISOString().slice(0,10);
+};
+const fmtDate = (iso) => new Date(iso+'T00:00:00').toLocaleDateString('en-AU',{weekday:'short',day:'numeric',month:'short'});
+
+// state.date always initialises to today on load/refresh — nothing persists a stale day.
+let state = {
+  date: todayStr(),
+  entries: [],
+  goal: Number(localStorage.getItem('goal') || 2400),
+  proteinGoal: Number(localStorage.getItem('proteinGoal') || 150),
+  input: '',
+  busy: false,
+  error: '',
+  manualOpen: false,
+  manual: {name:'',calories:'',protein:'',carbs:'',fat:''},
+};
+
+function loadEntries(date) {
+  try { return JSON.parse(localStorage.getItem('entries:'+date) || '[]'); }
+  catch(e) { return []; }
+}
+function saveEntries(date, list) {
+  localStorage.setItem('entries:'+date, JSON.stringify(list));
+}
+function loadSavedMeals() {
+  try { return JSON.parse(localStorage.getItem('savedMeals') || '[]'); }
+  catch(e) { return []; }
+}
+function saveSavedMeals(list) {
+  localStorage.setItem('savedMeals', JSON.stringify(list));
+}
+function weekTotals() {
+  const days = [...Array(7)].map((_,i)=>{ const d=new Date(); d.setDate(d.getDate()-(6-i)); return todayStr(d); });
+  const totals = {};
+  days.forEach(d => {
+    const list = loadEntries(d);
+    totals[d] = list.reduce((s,e)=>s+(Number(e.calories)||0),0);
+  });
+  return {days, totals};
+}
+function showToast(msg) {
+  const t = document.getElementById('toast');
+  t.textContent = msg; t.style.display='block';
+  clearTimeout(showToast._t);
+  showToast._t = setTimeout(()=>{ t.style.display='none'; }, 3000);
+}
+
+async function estimateFromText(description) {
+  const res = await fetch('/api/estimate', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ type:'text', description })
+  });
+  if (!res.ok) throw new Error('estimate failed');
+  return res.json();
+}
+async function estimateFromImage(base64, mediaType) {
+  const res = await fetch('/api/estimate', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ type:'image', imageBase64: base64, mediaType })
+  });
+  if (!res.ok) throw new Error('estimate failed');
+  return res.json();
+}
+
+function addEntry(item) {
+  const list = loadEntries(state.date);
+  list.push({ id: Date.now()+Math.random(), time: new Date().toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'}), ...item });
+  saveEntries(state.date, list);
+  state.entries = list;
+  render();
+}
+function removeEntry(id) {
+  const list = loadEntries(state.date).filter(e=>e.id!==id);
+  saveEntries(state.date, list);
+  state.entries = list;
+  render();
+}
+function toggleSaveMeal(entry) {
+  const list = loadSavedMeals();
+  const exists = list.some(m => m.name.toLowerCase() === entry.name.toLowerCase());
+  if (exists) {
+    showToast('Already saved');
+    return;
+  }
+  list.push({ name: entry.name, calories: entry.calories, protein: entry.protein, carbs: entry.carbs, fat: entry.fat });
+  saveSavedMeals(list);
+  showToast('Saved for quick logging');
+  render();
+}
+function removeSavedMeal(name) {
+  saveSavedMeals(loadSavedMeals().filter(m => m.name !== name));
+  render();
+}
+function logSavedMeal(meal) {
+  addEntry({ name: meal.name, calories: meal.calories, protein: meal.protein, carbs: meal.carbs, fat: meal.fat });
+}
+
+async function handleLogText() {
+  if (!state.input.trim()) { state.error='Describe what you ate first.'; render(); return; }
+  state.error=''; state.busy=true; render();
+  try {
+    const parsed = await estimateFromText(state.input);
+    addEntry({
+      name: parsed.name || state.input,
+      calories: Math.round(Number(parsed.calories)||0),
+      protein: Math.round(Number(parsed.protein)||0),
+      carbs: Math.round(Number(parsed.carbs)||0),
+      fat: Math.round(Number(parsed.fat)||0),
+    });
+    state.input='';
+  } catch(e) {
+    state.error="Couldn't estimate that — try manual entry or a photo.";
+  }
+  state.busy=false; render();
+}
+
+function fileToBase64(file) {
+  return new Promise((resolve,reject)=>{
+    const r = new FileReader();
+    r.onload = () => resolve(r.result.split(',')[1]);
+    r.onerror = () => reject(new Error('read failed'));
+    r.readAsDataURL(file);
+  });
+}
+
+async function handlePhoto(file) {
+  if (!file) return;
+  state.error=''; state.busy=true; render();
+  try {
+    const base64 = await fileToBase64(file);
+    const parsed = await estimateFromImage(base64, file.type || 'image/jpeg');
+    addEntry({
+      name: parsed.name || 'photo entry',
+      calories: Math.round(Number(parsed.calories)||0),
+      protein: Math.round(Number(parsed.protein)||0),
+      carbs: Math.round(Number(parsed.carbs)||0),
+      fat: Math.round(Number(parsed.fat)||0),
+    });
+  } catch(e) {
+    state.error="Couldn't read that photo — try again or enter manually.";
+  }
+  state.busy=false; render();
+}
+
+function submitManual() {
+  const m = state.manual;
+  if (!m.name.trim() || m.calories==='') { state.error='Enter at least a name and calories.'; render(); return; }
+  state.error='';
+  addEntry({
+    name: m.name.trim(),
+    calories: Math.round(Number(m.calories)||0),
+    protein: Math.round(Number(m.protein)||0),
+    carbs: Math.round(Number(m.carbs)||0),
+    fat: Math.round(Number(m.fat)||0),
+  });
+  state.manual = {name:'',calories:'',protein:'',carbs:'',fat:''};
+  state.manualOpen = false;
+  render();
+}
+
+function shiftDay(delta) {
+  const d = new Date(state.date+'T00:00:00');
+  d.setDate(d.getDate()+delta);
+  state.date = todayStr(d);
+  state.entries = loadEntries(state.date);
+  render();
+}
+
+function el(tag, attrs={}, children=[]) {
+  const e = document.createElement(tag);
+  Object.entries(attrs).forEach(([k,v])=>{
+    if (k==='style') Object.assign(e.style, v);
+    else if (k.startsWith('on')) e.addEventListener(k.slice(2).toLowerCase(), v);
+    else if (k==='html') e.innerHTML = v;
+    else e.setAttribute(k, v);
+  });
+  (Array.isArray(children)?children:[children]).forEach(c=>{
+    if (c===null||c===undefined) return;
+    e.appendChild(typeof c==='string' ? document.createTextNode(c) : c);
+  });
+  return e;
+}
+
+function goalBar(label, value, goalVal) {
+  const remaining = goalVal - value;
+  const pct = Math.min(100, Math.round((value/goalVal)*100));
+  return el('div',{style:{marginBottom:'10px'}},[
+    el('div',{style:{display:'flex',justifyContent:'space-between',alignItems:'baseline',marginBottom:'4px'}},[
+      el('span',{style:{fontSize:'11px',color:sub}}, label),
+      el('span',{style:{fontSize:'11px',color: remaining>=0?accent:bad}}, remaining>=0 ? remaining+' left' : Math.abs(remaining)+' over'),
+    ]),
+    el('div',{style:{height:'6px',background:line,width:'100%'}},[
+      el('div',{style:{height:'6px',width:pct+'%',background: remaining>=0?accent:bad}}),
+    ]),
+  ]);
+}
+
+function render() {
+  const app = document.getElementById('app');
+  app.innerHTML = '';
+
+  const totals = state.entries.reduce((acc,e)=>({
+    calories: acc.calories+(Number(e.calories)||0),
+    protein: acc.protein+(Number(e.protein)||0),
+    carbs: acc.carbs+(Number(e.carbs)||0),
+    fat: acc.fat+(Number(e.fat)||0),
+  }), {calories:0,protein:0,carbs:0,fat:0});
+
+  // header
+  const goalInput = el('input',{type:'number',value:state.goal,style:{width:'52px',background:'transparent',border:'none',borderBottom:'1px solid '+line,color:accent,fontSize:'11px',textAlign:'right'},
+    onchange:(e)=>{ state.goal = Number(e.target.value)||0; localStorage.setItem('goal', state.goal); render(); }});
+  const proteinGoalInput = el('input',{type:'number',value:state.proteinGoal,style:{width:'44px',background:'transparent',border:'none',borderBottom:'1px solid '+line,color:accent,fontSize:'11px',textAlign:'right'},
+    onchange:(e)=>{ state.proteinGoal = Number(e.target.value)||0; localStorage.setItem('proteinGoal', state.proteinGoal); render(); }});
+  app.appendChild(el('div',{style:{display:'flex',justifyContent:'space-between',alignItems:'baseline',flexWrap:'wrap',gap:'4px'}},[
+    el('span',{style:{fontSize:'11px',letterSpacing:'2px',color:sub,textTransform:'uppercase'}},'Log book'),
+    el('span',{style:{fontSize:'11px',color:sub}},['kcal goal ', goalInput, '  ·  protein ', proteinGoalInput, 'g']),
+  ]));
+
+  // date nav
+  app.appendChild(el('div',{style:{display:'flex',alignItems:'center',justifyContent:'space-between',margin:'12px 0 18px'}},[
+    el('button',{class:'btn-ghost',onclick:()=>shiftDay(-1)},'‹'),
+    el('button',{style:{background:'none',border:'none',color:text,fontSize:'15px',fontWeight:'bold',cursor:'pointer'},
+      onclick:()=>{ state.date=todayStr(); state.entries=loadEntries(state.date); render(); }}, fmtDate(state.date)),
+    el('button',{class:'btn-ghost',style: state.date>=todayStr() ? {color:sub,cursor:'default'} : {},onclick:()=>{ if(state.date<todayStr()) shiftDay(1); }},'›'),
+  ]));
+
+  // totals card
+  app.appendChild(el('div',{class:'card',style:{marginBottom:'16px'}},[
+    el('div',{style:{display:'flex',justifyContent:'space-between',alignItems:'flex-end',marginBottom:'12px'}},[
+      el('div',{},[
+        el('div',{style:{fontSize:'30px',fontWeight:'bold',lineHeight:'1'}}, String(totals.calories)),
+        el('div',{style:{fontSize:'11px',color:sub,marginTop:'2px'}}, 'kcal today'),
+      ]),
+      el('div',{},[
+        el('div',{style:{fontSize:'20px',fontWeight:'bold',lineHeight:'1',textAlign:'right'}}, totals.protein+'g'),
+        el('div',{style:{fontSize:'11px',color:sub,marginTop:'2px',textAlign:'right'}}, 'protein today'),
+      ]),
+    ]),
+    goalBar('calories', totals.calories, state.goal),
+    goalBar('protein', totals.protein, state.proteinGoal),
+    el('div',{style:{display:'flex',gap:'16px',marginTop:'8px',fontSize:'12px',color:sub}},[
+      el('span',{},'carbs '+totals.carbs+'g'),
+      el('span',{},'fat '+totals.fat+'g'),
+    ]),
+  ]));
+
+  // saved meals
+  const savedMeals = loadSavedMeals();
+  if (savedMeals.length > 0) {
+    const chipRow = el('div',{style:{display:'flex',gap:'6px',overflowX:'auto',paddingBottom:'4px'}});
+    savedMeals.forEach(m => {
+      chipRow.appendChild(el('button',{class:'chip',onclick:()=>logSavedMeal(m)}, [
+        el('span',{},m.name+' · '+m.calories+' kcal'),
+      ]));
+    });
+    app.appendChild(el('div',{style:{marginBottom:'14px'}},[
+      el('div',{style:{fontSize:'10px',letterSpacing:'1px',color:sub,textTransform:'uppercase',marginBottom:'6px'}}, 'Saved meals — tap to log'),
+      chipRow,
+    ]));
+  }
+
+  // input row
+  const textInput = el('input',{type:'text',placeholder:'e.g. 2 eggs, toast and a black coffee',value:state.input,
+    oninput:(e)=>{ state.input = e.target.value; },
+    onkeydown:(e)=>{ if(e.key==='Enter' && !state.busy) handleLogText(); }});
+  const logBtn = el('button',{class:'btn-primary',disabled:state.busy,onclick:handleLogText}, state.busy?'...':'Log');
+  const cameraBtn = el('button',{class:'icon-btn',title:'Take a photo',onclick:()=>document.getElementById('cameraInput').click()},'📷');
+  const uploadBtn = el('button',{class:'icon-btn',title:'Upload a photo',onclick:()=>document.getElementById('uploadInput').click()},'🖼');
+
+  app.appendChild(el('div',{style:{marginBottom:'8px'}},[
+    el('div',{class:'row'},[textInput, cameraBtn, uploadBtn, logBtn]),
+    el('button',{style:{background:'none',border:'none',color:sub,fontSize:'11px',marginTop:'6px',cursor:'pointer',textDecoration:'underline',padding:0},
+      onclick:()=>{ state.manualOpen=!state.manualOpen; render(); }}, state.manualOpen?'hide manual entry':'enter manually instead'),
+    state.error ? el('div',{style:{color:bad,fontSize:'12px',marginTop:'6px'}}, state.error) : null,
+  ]));
+
+  if (state.manualOpen) {
+    const m = state.manual;
+    const mk = (ph, key, span2) => el('input',{type: key==='name'?'text':'number', placeholder:ph, value:m[key],
+      style: span2 ? {gridColumn:'1 / -1'} : {},
+      oninput:(e)=>{ m[key]=e.target.value; }});
+    app.appendChild(el('div',{class:'card',style:{marginBottom:'16px',display:'grid',gridTemplateColumns:'1fr 1fr',gap:'8px'}},[
+      mk('food name','name',true),
+      mk('kcal','calories'),
+      mk('protein g','protein'),
+      mk('carbs g','carbs'),
+      mk('fat g','fat'),
+      el('button',{class:'btn-primary',style:{gridColumn:'1 / -1',padding:'8px'},onclick:submitManual},'add entry'),
+    ]));
+  }
+
+  // entries list
+  const list = el('div',{style:{marginBottom:'24px'}});
+  if (state.entries.length===0) {
+    list.appendChild(el('div',{class:'muted',style:{fontSize:'12px',padding:'12px 0'}}, 'nothing logged yet.'));
+  } else {
+    state.entries.forEach(e=>{
+      const alreadySaved = savedMeals.some(m => m.name.toLowerCase() === e.name.toLowerCase());
+      list.appendChild(el('div',{class:'hairline',style:{display:'flex',justifyContent:'space-between',alignItems:'center',padding:'8px 0'}},[
+        el('div',{},[
+          el('div',{style:{fontSize:'13px'}}, e.name),
+          el('div',{style:{fontSize:'10px',color:sub}}, e.time+' · P'+e.protein+' C'+e.carbs+' F'+e.fat),
+        ]),
+        el('div',{style:{display:'flex',alignItems:'center',gap:'10px'}},[
+          el('span',{style:{fontSize:'13px',color:accent}}, String(e.calories)),
+          el('button',{title: alreadySaved?'Already saved':'Save this meal for quick logging',
+            style:{background:'none',border:'none',color: alreadySaved?accent:sub,cursor:'pointer',fontSize:'13px'},
+            onclick:()=>toggleSaveMeal(e)}, alreadySaved?'★':'☆'),
+          el('button',{style:{background:'none',border:'none',color:sub,cursor:'pointer',fontSize:'14px'},onclick:()=>removeEntry(e.id)},'×'),
+        ]),
+      ]));
+    });
+  }
+  app.appendChild(list);
+
+  // manage saved meals
+  if (savedMeals.length > 0) {
+    const mgmt = el('details',{style:{marginBottom:'24px'}},[
+      el('summary',{style:{fontSize:'11px',color:sub,cursor:'pointer'}}, 'Manage saved meals'),
+    ]);
+    savedMeals.forEach(m => {
+      mgmt.appendChild(el('div',{style:{display:'flex',justifyContent:'space-between',alignItems:'center',padding:'6px 0',fontSize:'12px'}},[
+        el('span',{},m.name+' — '+m.calories+' kcal / '+m.protein+'g protein'),
+        el('button',{style:{background:'none',border:'none',color:sub,cursor:'pointer',fontSize:'14px'},onclick:()=>removeSavedMeal(m.name)},'×'),
+      ]));
+    });
+    app.appendChild(mgmt);
+  }
+
+  // week chart
+  const {days, totals: wt} = weekTotals();
+  const maxWeek = Math.max(state.goal, ...days.map(d=>wt[d]||0), 1);
+  const chartRow = el('div',{style:{display:'flex',alignItems:'flex-end',gap:'6px',height:'80px'}});
+  days.forEach(d=>{
+    const val = wt[d]||0;
+    const h = Math.max(2, (val/maxWeek)*72);
+    chartRow.appendChild(el('div',{style:{flex:'1',display:'flex',flexDirection:'column',alignItems:'center',cursor:'pointer'},
+      onclick:()=>{ state.date=d; state.entries=loadEntries(d); render(); }},[
+      el('div',{style:{width:'100%',height:h+'px',background: d===state.date?accent:(val>state.goal?bad:line)}}),
+      el('div',{style:{fontSize:'9px',color: d===state.date?accent:sub,marginTop:'4px'}}, new Date(d+'T00:00:00').toLocaleDateString('en-AU',{weekday:'narrow'})),
+    ]));
+  });
+  app.appendChild(el('div',{},[
+    el('div',{style:{fontSize:'11px',letterSpacing:'2px',color:sub,textTransform:'uppercase',marginBottom:'10px'}}, 'Last 7 days'),
+    chartRow,
+  ]));
+}
+
+document.getElementById('cameraInput').addEventListener('change', (e)=>{
+  const file = e.target.files[0];
+  handlePhoto(file);
+  e.target.value = '';
+});
+document.getElementById('uploadInput').addEventListener('change', (e)=>{
+  const file = e.target.files[0];
+  handlePhoto(file);
+  e.target.value = '';
+});
+
+// Always start on today's log when the app opens.
+state.date = todayStr();
+state.entries = loadEntries(state.date);
+render();
+
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('/service-worker.js').catch(()=>{});
+  });
+}
+</script>
+</body>
+</html>
