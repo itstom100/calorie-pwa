@@ -42,27 +42,46 @@ export default async function handler(req, res) {
         'anthropic-version': '2023-06-01',
       },
       body: JSON.stringify({
-        model: 'claude-sonnet-4-6',
+        // Real API model id — the sandbox-only alias used in Claude.ai artifacts
+        // ("claude-sonnet-4-6") does not exist on the public API and was causing
+        // every request here to fail.
+        model: 'claude-sonnet-5',
         max_tokens: 300,
         messages: [{ role: 'user', content }],
       }),
     });
 
+    const raw = await response.text();
+
     if (!response.ok) {
-      const errText = await response.text();
-      return res.status(502).json({ error: 'Anthropic API error', detail: errText });
+      console.error('Anthropic API error', response.status, raw);
+      return res.status(502).json({ error: 'Anthropic API error', status: response.status, detail: raw });
     }
 
-    const data = await response.json();
+    let data;
+    try {
+      data = JSON.parse(raw);
+    } catch (e) {
+      return res.status(502).json({ error: 'Anthropic returned non-JSON response', detail: raw });
+    }
+
     const text = (data.content || [])
       .map((b) => b.text || '')
       .join('')
       .replace(/```json|```/g, '')
       .trim();
 
-    const parsed = JSON.parse(text);
+    let parsed;
+    try {
+      parsed = JSON.parse(text);
+    } catch (e) {
+      console.error('Could not parse model output as JSON', text);
+      return res.status(502).json({ error: 'Could not parse nutrition estimate', detail: text });
+    }
+
     return res.status(200).json(parsed);
   } catch (err) {
+    console.error('Estimate handler crashed', err);
     return res.status(500).json({ error: 'Failed to estimate nutrition', detail: String(err) });
   }
 }
